@@ -5,10 +5,22 @@ const axios = require('axios');
 const cloudinary = require('cloudinary').v2;
 const express = require('express');
 
-// ========== OPTIMIZACIONES PARA RENDER ==========
+// ========== OPTIMIZACIONES EXTREMAS PARA MEMORIA ==========
 // Forzar un solo proceso y límites de memoria
 process.env.WEB_CONCURRENCY = '1';
-process.setMaxListeners(20);
+process.env.NODE_OPTIONS = '--max-old-space-size=384'; // Limitar Node a 384MB
+process.setMaxListeners(10);
+
+// Forzar garbage collection cada cierto tiempo
+let gcInterval;
+if (global.gc) {
+    gcInterval = setInterval(() => {
+        console.log('🧹 Forzando garbage collection...');
+        global.gc();
+    }, 300000); // Cada 5 minutos
+} else {
+    console.log('⚠️ Ejecuta node con --expose-gc para mejores resultados');
+}
 
 // ========== SERVIDOR HTTP PARA RENDER ==========
 const app = express();
@@ -58,19 +70,27 @@ console.log('🚪 Puerto HTTP:', PORT);
 
 // Estado de conexión de cada asesora
 const estadoAsesoras = {
-    asesora1: { lista: false, intentos: 0, ultimo_mensaje: null, reconectando: false },
-    asesora2: { lista: false, intentos: 0, ultimo_mensaje: null, reconectando: false }
+    asesora1: { lista: false, intentos: 0, ultimo_mensaje: null, reconectando: false, cliente: null },
+    asesora2: { lista: false, intentos: 0, ultimo_mensaje: null, reconectando: false, cliente: null }
 };
 
-// Monitoreo de memoria
+// Monitoreo de memoria intensivo
 setInterval(() => {
     const used = process.memoryUsage();
-    console.log(`💾 Memoria: ${Math.round(used.heapUsed / 1024 / 1024)} MB / ${Math.round(used.heapTotal / 1024 / 1024)} MB`);
-}, 60000); // Cada 60 segundos
+    const heapUsedMB = Math.round(used.heapUsed / 1024 / 1024);
+    const heapTotalMB = Math.round(used.heapTotal / 1024 / 1024);
+    console.log(`💾 Memoria: ${heapUsedMB} MB / ${heapTotalMB} MB`);
+    
+    // Si la memoria supera 400MB, forzar GC
+    if (heapUsedMB > 400 && global.gc) {
+        console.log('⚠️ Memoria alta, forzando GC urgente');
+        global.gc();
+    }
+}, 30000); // Cada 30 segundos
 
 // ── FUNCIÓN PARA FORZAR RECONEXIÓN ───────────────────────────────────────────
 function forzarReconexion(asesora, client) {
-    const timeout = 60000; // 60 segundos (más tiempo)
+    const timeout = 60000; // 60 segundos
     
     setTimeout(() => {
         if (!estadoAsesoras[asesora].lista && !estadoAsesoras[asesora].reconectando) {
@@ -92,7 +112,7 @@ function forzarReconexion(asesora, client) {
                     } catch (e) {
                         console.log(`   ⚠️ Error al inicializar: ${e.message}`);
                     }
-                }, 5000);
+                }, 8000); // 8 segundos para liberar memoria
             } else {
                 console.log(`❌ ${asesora} no pudo conectar después de 3 intentos`);
                 console.log(`   💡 Sugerencia: Limpia la carpeta .wwebjs_auth/${asesora} y vuelve a escanear el QR`);
@@ -103,11 +123,9 @@ function forzarReconexion(asesora, client) {
 
 // ── FUNCIÓN PARA SUBIR MEDIA A CLOUDINARY ────────────────────────────────────
 async function subirACloudinary(mediaData, mimetype, asesora) {
-    // Verificar si Cloudinary está configurado correctamente
     if (!process.env.CLOUDINARY_CLOUD_NAME || 
         !process.env.CLOUDINARY_API_KEY || 
         !process.env.CLOUDINARY_API_SECRET) {
-        console.log(`   ⚠️ Cloudinary no configurado, omitiendo subida`);
         return null;
     }
     
@@ -156,7 +174,7 @@ async function enviarAFlask(payload) {
                 'Content-Type': 'application/json', 
                 'X-WA-Token': WA_TOKEN 
             },
-            timeout: 30000,
+            timeout: 15000, // Reducido a 15 segundos
         });
         if (res.status === 200 || res.status === 201) {
             console.log(`   ✅ Guardado en BD`);
@@ -164,9 +182,6 @@ async function enviarAFlask(payload) {
         }
         return false;
     } catch (err) {
-        if (err.response?.status !== 200 && err.response?.status !== 201) {
-            console.error(`   ❌ Error Flask: ${err.response?.status}`);
-        }
         return false;
     }
 }
@@ -189,7 +204,6 @@ async function procesarMensaje(msg, asesora, direccion) {
         
         if (esLlamada) tipo = msg.type || 'call';
         
-        // PROCESAR MEDIA Y SUBIR A CLOUDINARY
         if (msg.hasMedia) {
             hasMedia = true;
             try {
@@ -197,16 +211,10 @@ async function procesarMensaje(msg, asesora, direccion) {
                 if (media) {
                     mimetype = media.mimetype;
                     tipo = mimetype?.split('/')[0] || 'file';
-                    
-                    console.log(`   📤 Subiendo a Cloudinary...`);
                     const cloudinaryUrl = await subirACloudinary(media.data, mimetype, asesora);
-                    
-                    if (cloudinaryUrl) {
-                        media_url = cloudinaryUrl;
-                    }
+                    if (cloudinaryUrl) media_url = cloudinaryUrl;
                 }
             } catch (error) {
-                console.error(`   ❌ Error media: ${error.message}`);
                 tipo = 'media';
             }
         }
@@ -221,7 +229,6 @@ async function procesarMensaje(msg, asesora, direccion) {
         if (contenido) console.log(`   💬 ${contenido.substring(0, 80)}`);
         if (media_url) console.log(`   🔗 URL guardada`);
         
-        // Actualizar último mensaje
         estadoAsesoras[asesora].ultimo_mensaje = new Date().toISOString();
         
         await enviarAFlask({
@@ -236,9 +243,8 @@ async function procesarMensaje(msg, asesora, direccion) {
     }
 }
 
-// ── CREAR CLIENTE POR ASESORA ─────────────────────────────────────────────────
+// ── CREAR CLIENTE POR ASESORA (VERSIÓN ULTRA OPTIMIZADA) ─────────────────────────────────
 function crearCliente(numero, asesora) {
-    // NO especificar executablePath - dejar que Puppeteer lo maneje automáticamente
     const client = new Client({
         authStrategy: new LocalAuth({ clientId: asesora, dataPath: './.wwebjs_auth' }),
         puppeteer: { 
@@ -256,7 +262,17 @@ function crearCliente(numero, asesora) {
                 '--disable-background-timer-throttling',
                 '--disable-backgrounding-occluded-windows',
                 '--disable-renderer-backgrounding',
-                '--memory-pressure-off'
+                '--memory-pressure-off',
+                '--max_old_space_size=256',
+                '--disable-extensions',
+                '--disable-component-extensions-with-background-pages',
+                '--disable-default-apps',
+                '--mute-audio',
+                '--no-default-browser-check',
+                '--disable-sync',
+                '--disable-translate',
+                '--hide-scrollbars',
+                '--disable-notifications'
             ],
         },
     });
@@ -289,11 +305,10 @@ function crearCliente(numero, asesora) {
         console.warn(`⚠️ ${asesora} desconectada: ${reason}`);
         estadoAsesoras[asesora].lista = false;
         estadoAsesoras[asesora].reconectando = false;
-        // Esperar más tiempo antes de reconectar
         setTimeout(() => {
             if (!estadoAsesoras[asesora].lista && !estadoAsesoras[asesora].reconectando) {
                 estadoAsesoras[asesora].reconectando = true;
-                console.log(`🔄 Reconectando ${asesora} en 10 segundos...`);
+                console.log(`🔄 Reconectando ${asesora} en 15 segundos...`);
                 setTimeout(() => {
                     estadoAsesoras[asesora].reconectando = false;
                     try {
@@ -301,7 +316,7 @@ function crearCliente(numero, asesora) {
                     } catch (e) {
                         console.log(`   ⚠️ Error al reconectar: ${e.message}`);
                     }
-                }, 10000);
+                }, 15000);
             }
         }, 5000);
     });
@@ -318,14 +333,12 @@ function crearCliente(numero, asesora) {
         }
     });
 
-    // Inicializar con manejo de errores
     try {
         client.initialize();
     } catch (error) {
         console.error(`❌ Error al inicializar ${asesora}:`, error.message);
     }
     
-    // FORZAR RECONEXIÓN después de 60 segundos si no está lista
     forzarReconexion(asesora, client);
     
     return client;
@@ -334,7 +347,6 @@ function crearCliente(numero, asesora) {
 // ========== ENDPOINTS DEL SERVIDOR HTTP ==========
 app.use(express.json());
 
-// Endpoint principal
 app.get('/', (req, res) => {
     res.json({
         status: 'online',
@@ -355,25 +367,14 @@ app.get('/', (req, res) => {
     });
 });
 
-// Health check para Render
 app.get('/health', (req, res) => {
-    const conectadas = Object.values(estadoAsesoras).some(e => e.lista);
-    if (conectadas) {
-        res.status(200).json({ 
-            status: 'healthy', 
-            connected: true,
-            uptime: process.uptime()
-        });
-    } else {
-        res.status(200).json({  // Cambiado a 200 para evitar que Render reinicie
-            status: 'degraded', 
-            connected: false,
-            message: 'Esperando escaneo de QR'
-        });
-    }
+    res.status(200).json({ 
+        status: 'alive', 
+        uptime: process.uptime(),
+        memory: process.memoryUsage().heapUsed / 1024 / 1024
+    });
 });
 
-// Endpoint para ver estado (sin exponer secretos)
 app.get('/status', (req, res) => {
     res.json({
         service: 'WhatsApp Service',
@@ -384,23 +385,17 @@ app.get('/status', (req, res) => {
     });
 });
 
-// Iniciar servidor HTTP
 const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`✅ Servidor HTTP escuchando en puerto ${PORT}`);
     console.log(`📊 Health check disponible en /health`);
     console.log(`📈 Estado disponible en /status`);
 });
 
-// Mantener el servicio activo con pings automáticos
+// Mantener el servicio activo
 setInterval(async () => {
     try {
-        const response = await axios.get(`http://localhost:${PORT}/health`, { timeout: 5000 });
-        if (response.status === 200) {
-            console.log('💓 Health check ejecutado - Servidor activo');
-        }
-    } catch (error) {
-        console.error('❌ Health check falló:', error.message);
-    }
+        await axios.get(`http://localhost:${PORT}/health`, { timeout: 5000 });
+    } catch (error) {}
 }, 14 * 60 * 1000);
 
 // ── ARRANCAR ──────────────────────────────────────────────────────────────────
@@ -418,36 +413,23 @@ async function verificarFlask() {
 }
 
 verificarFlask().then(() => {
-    // Iniciar asesoras con un pequeño retraso entre ellas para evitar sobrecarga
     const entradas = Object.entries(ASESORAS);
     entradas.forEach(([numero, asesora], index) => {
         if (numero && numero !== 'undefined') {
             setTimeout(() => {
                 console.log(`⏳ Iniciando cliente para ${asesora}...`);
                 crearCliente(numero, asesora);
-            }, index * 5000); // 5 segundos de diferencia entre asesoras
+            }, index * 10000); // 10 segundos de diferencia
         } else {
             console.error(`❌ Número no configurado para ${asesora}`);
         }
     });
 });
 
-// ── LIMPIEZA DE SESIONES CORRUPTAS ────────────────────────────────────────────
-setTimeout(() => {
-    Object.entries(estadoAsesoras).forEach(([asesora, estado]) => {
-        if (!estado.lista && estado.intentos >= 2) {
-            console.log(`\n💡 ${asesora} no está conectada. Para solucionar:`);
-            console.log(`   1. Detén el servicio (Ctrl+C)`);
-            console.log(`   2. Ejecuta: rm -rf .wwebjs_auth/${asesora}`);
-            console.log(`   3. Reinicia: node index.js`);
-            console.log(`   4. Escanea el QR nuevamente\n`);
-        }
-    });
-}, 180000); // 3 minutos
-
 // ── MANEJO DE SEÑALES ─────────────────────────────────────────────────────────
 process.on('SIGINT', async () => {
     console.log('\n👋 Cerrando sesiones...');
+    if (gcInterval) clearInterval(gcInterval);
     server.close(() => {
         console.log('✅ Servidor HTTP cerrado');
         process.exit(0);
@@ -456,6 +438,7 @@ process.on('SIGINT', async () => {
 
 process.on('SIGTERM', async () => {
     console.log('\n⚠️ Recibido SIGTERM, cerrando...');
+    if (gcInterval) clearInterval(gcInterval);
     server.close(() => {
         console.log('✅ Servidor HTTP cerrado');
         process.exit(0);
@@ -464,10 +447,8 @@ process.on('SIGTERM', async () => {
 
 process.on('uncaughtException', (err) => {
     console.error('❌ Error no capturado:', err.message);
-    // No salir, solo registrar
 });
 
 process.on('unhandledRejection', (err) => {
     console.error('❌ Promesa rechazada:', err.message);
-    // No salir, solo registrar
 });
