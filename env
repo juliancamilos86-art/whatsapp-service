@@ -1,0 +1,14 @@
+
+FLASK_API_URL=https://sistema-de-recolecci-n-facatativ-pnyf.onrender.com
+
+# ── Token secreto ────────────────────────────────────────────────────────────
+WA_SECRET_TOKEN=8bb0f8801ed34b4bb418afe84f73bd294ead2b5302dd88f210b742f35617fab5
+
+# ── Números de asesoras ──────────────────────────────────────────────────────
+NUMERO_ASESORA1=573212526461
+NUMERO_ASESORA2=573107694751
+
+# ── Cloudinary ───────────────────────────────────────────────────────────────
+CLOUDINARY_CLOUD_NAME=dcahg6ff3
+CLOUDINARY_API_KEY=839724315891476
+CLOUDINARY_API_SECRET=EL_SECRETO_QUE_TIENES_EN_RENDER
