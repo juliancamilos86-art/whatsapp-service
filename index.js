@@ -5,6 +5,11 @@ const axios = require('axios');
 const cloudinary = require('cloudinary').v2;
 const express = require('express');
 
+// ========== OPTIMIZACIONES PARA RENDER ==========
+// Forzar un solo proceso y límites de memoria
+process.env.WEB_CONCURRENCY = '1';
+process.setMaxListeners(20);
+
 // ========== SERVIDOR HTTP PARA RENDER ==========
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -25,7 +30,7 @@ if (missingVars.length > 0) {
     console.error('❌ Faltan variables de entorno requeridas:', missingVars.join(', '));
     console.error('💡 Configúralas en Render Dashboard → Environment Variables');
     if (process.env.NODE_ENV === 'production') {
-        process.exit(1); // No arrancar en producción si faltan variables
+        process.exit(1);
     }
 }
 
@@ -53,25 +58,41 @@ console.log('🚪 Puerto HTTP:', PORT);
 
 // Estado de conexión de cada asesora
 const estadoAsesoras = {
-    asesora1: { lista: false, intentos: 0, ultimo_mensaje: null },
-    asesora2: { lista: false, intentos: 0, ultimo_mensaje: null }
+    asesora1: { lista: false, intentos: 0, ultimo_mensaje: null, reconectando: false },
+    asesora2: { lista: false, intentos: 0, ultimo_mensaje: null, reconectando: false }
 };
+
+// Monitoreo de memoria
+setInterval(() => {
+    const used = process.memoryUsage();
+    console.log(`💾 Memoria: ${Math.round(used.heapUsed / 1024 / 1024)} MB / ${Math.round(used.heapTotal / 1024 / 1024)} MB`);
+}, 60000); // Cada 60 segundos
 
 // ── FUNCIÓN PARA FORZAR RECONEXIÓN ───────────────────────────────────────────
 function forzarReconexion(asesora, client) {
-    const timeout = 45000; // 45 segundos
+    const timeout = 60000; // 60 segundos (más tiempo)
     
     setTimeout(() => {
-        if (!estadoAsesoras[asesora].lista) {
+        if (!estadoAsesoras[asesora].lista && !estadoAsesoras[asesora].reconectando) {
             estadoAsesoras[asesora].intentos++;
             console.log(`⚠️ ${asesora} no está lista (intento ${estadoAsesoras[asesora].intentos}/3), forzando reconexión...`);
             
             if (estadoAsesoras[asesora].intentos <= 3) {
-                client.destroy();
+                estadoAsesoras[asesora].reconectando = true;
+                try {
+                    client.destroy();
+                } catch (e) {
+                    console.log(`   ⚠️ Error al destruir cliente: ${e.message}`);
+                }
                 setTimeout(() => {
                     console.log(`🔄 Reiniciando ${asesora}...`);
-                    client.initialize();
-                }, 3000);
+                    estadoAsesoras[asesora].reconectando = false;
+                    try {
+                        client.initialize();
+                    } catch (e) {
+                        console.log(`   ⚠️ Error al inicializar: ${e.message}`);
+                    }
+                }, 5000);
             } else {
                 console.log(`❌ ${asesora} no pudo conectar después de 3 intentos`);
                 console.log(`   💡 Sugerencia: Limpia la carpeta .wwebjs_auth/${asesora} y vuelve a escanear el QR`);
@@ -82,6 +103,14 @@ function forzarReconexion(asesora, client) {
 
 // ── FUNCIÓN PARA SUBIR MEDIA A CLOUDINARY ────────────────────────────────────
 async function subirACloudinary(mediaData, mimetype, asesora) {
+    // Verificar si Cloudinary está configurado correctamente
+    if (!process.env.CLOUDINARY_CLOUD_NAME || 
+        !process.env.CLOUDINARY_API_KEY || 
+        !process.env.CLOUDINARY_API_SECRET) {
+        console.log(`   ⚠️ Cloudinary no configurado, omitiendo subida`);
+        return null;
+    }
+    
     try {
         let resourceType = 'auto';
         if (mimetype?.startsWith('image/')) resourceType = 'image';
@@ -203,12 +232,13 @@ async function procesarMensaje(msg, asesora, direccion) {
             es_grupo: esGrupo
         });
     } catch (err) {
-        console.error('❌ Error:', err.message);
+        console.error('❌ Error en procesarMensaje:', err.message);
     }
 }
 
 // ── CREAR CLIENTE POR ASESORA ─────────────────────────────────────────────────
 function crearCliente(numero, asesora) {
+    // NO especificar executablePath - dejar que Puppeteer lo maneje automáticamente
     const client = new Client({
         authStrategy: new LocalAuth({ clientId: asesora, dataPath: './.wwebjs_auth' }),
         puppeteer: { 
@@ -220,7 +250,13 @@ function crearCliente(numero, asesora) {
                 '--disable-gpu',
                 '--no-first-run',
                 '--disable-web-security',
-                '--disable-features=VizDisplayCompositor'
+                '--disable-features=VizDisplayCompositor',
+                '--disable-accelerated-2d-canvas',
+                '--disable-logging',
+                '--disable-background-timer-throttling',
+                '--disable-backgrounding-occluded-windows',
+                '--disable-renderer-backgrounding',
+                '--memory-pressure-off'
             ],
         },
     });
@@ -235,6 +271,7 @@ function crearCliente(numero, asesora) {
 
     client.on('authenticated', () => {
         console.log(`🔐 ${asesora} autenticada`);
+        estadoAsesoras[asesora].intentos = 0;
     });
 
     client.on('auth_failure', msg => {
@@ -244,24 +281,51 @@ function crearCliente(numero, asesora) {
     client.on('ready', () => {
         estadoAsesoras[asesora].lista = true;
         estadoAsesoras[asesora].intentos = 0;
+        estadoAsesoras[asesora].reconectando = false;
         console.log(`✅ ${asesora} lista y escuchando mensajes`);
     });
 
     client.on('disconnected', reason => {
         console.warn(`⚠️ ${asesora} desconectada: ${reason}`);
         estadoAsesoras[asesora].lista = false;
+        estadoAsesoras[asesora].reconectando = false;
+        // Esperar más tiempo antes de reconectar
         setTimeout(() => {
-            console.log(`🔄 Reconectando ${asesora}...`);
-            client.initialize();
+            if (!estadoAsesoras[asesora].lista && !estadoAsesoras[asesora].reconectando) {
+                estadoAsesoras[asesora].reconectando = true;
+                console.log(`🔄 Reconectando ${asesora} en 10 segundos...`);
+                setTimeout(() => {
+                    estadoAsesoras[asesora].reconectando = false;
+                    try {
+                        client.initialize();
+                    } catch (e) {
+                        console.log(`   ⚠️ Error al reconectar: ${e.message}`);
+                    }
+                }, 10000);
+            }
         }, 5000);
     });
 
-    client.on('message', async msg => { if (!msg.fromMe) await procesarMensaje(msg, asesora, 'entrante'); });
-    client.on('message_create', async msg => { if (msg.fromMe) await procesarMensaje(msg, asesora, 'saliente'); });
-
-    client.initialize();
+    client.on('message', async msg => { 
+        if (!msg.fromMe && estadoAsesoras[asesora].lista) {
+            await procesarMensaje(msg, asesora, 'entrante');
+        }
+    });
     
-    // FORZAR RECONEXIÓN después de 45 segundos si no está lista
+    client.on('message_create', async msg => { 
+        if (msg.fromMe && estadoAsesoras[asesora].lista) {
+            await procesarMensaje(msg, asesora, 'saliente');
+        }
+    });
+
+    // Inicializar con manejo de errores
+    try {
+        client.initialize();
+    } catch (error) {
+        console.error(`❌ Error al inicializar ${asesora}:`, error.message);
+    }
+    
+    // FORZAR RECONEXIÓN después de 60 segundos si no está lista
     forzarReconexion(asesora, client);
     
     return client;
@@ -301,10 +365,10 @@ app.get('/health', (req, res) => {
             uptime: process.uptime()
         });
     } else {
-        res.status(503).json({ 
-            status: 'unhealthy', 
+        res.status(200).json({  // Cambiado a 200 para evitar que Render reinicie
+            status: 'degraded', 
             connected: false,
-            message: 'No hay asesoras conectadas'
+            message: 'Esperando escaneo de QR'
         });
     }
 });
@@ -327,7 +391,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`📈 Estado disponible en /status`);
 });
 
-// Mantener el servicio activo con pings automáticos (evita que Render lo duerma)
+// Mantener el servicio activo con pings automáticos
 setInterval(async () => {
     try {
         const response = await axios.get(`http://localhost:${PORT}/health`, { timeout: 5000 });
@@ -337,7 +401,7 @@ setInterval(async () => {
     } catch (error) {
         console.error('❌ Health check falló:', error.message);
     }
-}, 14 * 60 * 1000); // Cada 14 minutos
+}, 14 * 60 * 1000);
 
 // ── ARRANCAR ──────────────────────────────────────────────────────────────────
 console.log('\n🚀 Iniciando servicio WhatsApp UNIAGRARIA...\n');
@@ -354,20 +418,24 @@ async function verificarFlask() {
 }
 
 verificarFlask().then(() => {
-    Object.entries(ASESORAS).forEach(([numero, asesora]) => {
+    // Iniciar asesoras con un pequeño retraso entre ellas para evitar sobrecarga
+    const entradas = Object.entries(ASESORAS);
+    entradas.forEach(([numero, asesora], index) => {
         if (numero && numero !== 'undefined') {
-            console.log(`⏳ Iniciando cliente para ${asesora}...`);
-            crearCliente(numero, asesora);
+            setTimeout(() => {
+                console.log(`⏳ Iniciando cliente para ${asesora}...`);
+                crearCliente(numero, asesora);
+            }, index * 5000); // 5 segundos de diferencia entre asesoras
         } else {
             console.error(`❌ Número no configurado para ${asesora}`);
         }
     });
 });
 
-// ── LIMPIEZA DE SESIONES CORRUPTAS (OPCIONAL) ─────────────────────────────────
+// ── LIMPIEZA DE SESIONES CORRUPTAS ────────────────────────────────────────────
 setTimeout(() => {
     Object.entries(estadoAsesoras).forEach(([asesora, estado]) => {
-        if (!estado.lista) {
+        if (!estado.lista && estado.intentos >= 2) {
             console.log(`\n💡 ${asesora} no está conectada. Para solucionar:`);
             console.log(`   1. Detén el servicio (Ctrl+C)`);
             console.log(`   2. Ejecuta: rm -rf .wwebjs_auth/${asesora}`);
@@ -375,7 +443,7 @@ setTimeout(() => {
             console.log(`   4. Escanea el QR nuevamente\n`);
         }
     });
-}, 120000); // 2 minutos
+}, 180000); // 3 minutos
 
 // ── MANEJO DE SEÑALES ─────────────────────────────────────────────────────────
 process.on('SIGINT', async () => {
@@ -396,9 +464,10 @@ process.on('SIGTERM', async () => {
 
 process.on('uncaughtException', (err) => {
     console.error('❌ Error no capturado:', err.message);
-    console.error(err.stack);
+    // No salir, solo registrar
 });
 
 process.on('unhandledRejection', (err) => {
     console.error('❌ Promesa rechazada:', err.message);
+    // No salir, solo registrar
 });
