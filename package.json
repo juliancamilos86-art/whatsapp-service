@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
+    "postinstall": "npx puppeteer browsers install chrome",
     "test": "node -e \"require('dotenv').config(); console.log('Variables cargadas:', Object.keys(process.env).filter(k => k.includes('NUMERO') || k.includes('TOKEN')))\""
   },
   "dependencies": {
